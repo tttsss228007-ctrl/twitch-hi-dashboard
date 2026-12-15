@@ -1,8 +1,11 @@
 # syntax=docker/dockerfile:1
 
+# Code and build artifacts live in /usr/src/app, NOT in /app: on Bothost /app is
+# bind-mounted from the Git checkout at runtime (and hides image files placed there),
+# while /app/data is the persistent data volume.
 # ── build: install all dependencies and build the frontend ────────────────────
 FROM node:24-bookworm-slim AS build
-WORKDIR /app
+WORKDIR /usr/src/app
 
 COPY package.json package-lock.json tsconfig.base.json ./
 COPY packages/shared/package.json packages/shared/
@@ -13,21 +16,22 @@ RUN npm ci
 COPY . .
 RUN npm run build && npm prune --omit=dev
 
-# ── runtime: server serves API + built SPA from apps/web/dist ─────────────────
+# ── runtime: server serves API + built SPA from /usr/src/app/apps/web/dist ────
 FROM node:24-bookworm-slim AS runtime
-WORKDIR /app
+WORKDIR /usr/src/app
 
 ENV NODE_ENV=production \
     HOST=0.0.0.0 \
     PORT=3000 \
     DATA_DIR=/app/data \
-    WEB_DIST=/app/apps/web/dist
+    WEB_DIST=/usr/src/app/apps/web/dist
 
-COPY --from=build /app /app
-RUN mkdir -p /app/data && chown -R node:node /app
-USER node
+COPY --from=build /usr/src/app /usr/src/app
+RUN mkdir -p /app/data && chmod 777 /app/data
 
-VOLUME ["/app/data"]
 EXPOSE 3000
+VOLUME ["/app/data"]
 
-CMD ["npm", "start"]
+# The data directory may be a bind mount with host ownership, so make sure it is
+# writable before starting the server.
+CMD ["sh", "-c", "mkdir -p /app/data 2>/dev/null || true; chmod 777 /app/data 2>/dev/null || true; exec npm start"]

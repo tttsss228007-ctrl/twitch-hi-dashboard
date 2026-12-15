@@ -179,7 +179,29 @@ docker build -t twitch-hi .
 docker run --rm -p 3000:3000 --env-file .env -v twitch-hi-data:/app/data twitch-hi
 ```
 
-Образ собирает фронтенд и запускает сервер; база и dev-ключ (если не задан `TOKEN_ENCRYPTION_KEY`) хранятся в `/app/data`. Для production задайте `NODE_ENV=production`, `TOKEN_ENCRYPTION_KEY` и публичный HTTPS `APP_URL` (обычно перед контейнером ставят reverse proxy с TLS на 443).
+Образ собирает фронтенд и запускает сервер; база хранится в `/app/data`. Код и собранный фронтенд лежат в `/usr/src/app` (а не в `/app`) — так образ корректно работает на Bothost, где `/app` при запуске монтируется с исходниками из Git. Для production задайте `NODE_ENV=production`, `TOKEN_ENCRYPTION_KEY` и публичный HTTPS `APP_URL` (обычно перед контейнером ставят reverse proxy с TLS на 443).
+
+## Деплой на Bothost
+
+Bothost запускает проект в Docker-контейнере с доменом и HTTPS — этого достаточно и для панели, и для OAuth-callback, и для вебхуков EventSub.
+
+1. Создайте бота из Git: Git URL `https://github.com/tttsss228007-ctrl/twitch-hi-dashboard.git`, ветка `main`, язык Node.js.
+2. В «Дополнительных настройках» включите **«Использовать собственный Dockerfile»** (файл `Dockerfile` уже в корне репозитория), включите **«Использовать домен»** и оставьте внутренний порт `3000`. Запишите выданный HTTPS-домен вида `https://<имя>.bothost.tech`.
+3. В переменных окружения бота задайте:
+
+   | Переменная | Значение |
+   | --- | --- |
+   | `NODE_ENV` | `production` |
+   | `APP_URL` | выданный HTTPS-домен без завершающего `/` |
+   | `TOKEN_ENCRYPTION_KEY` | 64 hex-символа (`openssl rand -hex 32`) |
+   | `EVENTSUB_WEBHOOK_SECRET` | случайная строка 10–100 символов |
+   | `TWITCH_CLIENT_ID`, `TWITCH_CLIENT_SECRET` | из Twitch Developer Console |
+   | `DATA_DIR` | `/app/data` (если платформа не задала сама) |
+
+4. Запустите сборку/деплой и дождитесь статуса «работает». Проверьте `https://<домен>/api/health` — должно вернуться `{"ok":true,...}`, и откройте `https://<домен>/` — загрузится панель.
+5. В Twitch Developer Console пропишите OAuth Redirect URL `https://<домен>/api/auth/twitch/callback` (и EventSub callback `https://<домен>/api/webhooks/twitch/eventsub`, если консоль его спрашивает).
+
+База данных и сессии хранятся в `/app/data` и переживают пересборки. После изменения кода сделайте push в GitHub и в карточке бота нажмите «Сохранить и пересобрать»; после изменения переменных окружения контейнер пересоздаётся автоматически (пересборка образа не требуется).
 
 ## Ограничения и что пока не реализовано
 
