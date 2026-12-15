@@ -7,6 +7,20 @@ import { Db } from './db';
 import { uuid } from './util';
 
 const LEASE_TTL_MS = 30_000;
+const LEASE_HEARTBEAT_MS = 10_000;
+const LEASE_WAIT_MS = 45_000;
+const LEASE_POLL_MS = 1_500;
+
+/** True if a process with this pid exists in the current container/namespace. */
+function isProcessAlive(pid: number | null): boolean {
+  if (!pid || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
 
 /** Loads variables from the repository root .env (if present) without overriding real environment variables. */
 function loadDotEnv(): void {
@@ -19,25 +33,57 @@ function loadDotEnv(): void {
   }
 }
 
-function acquireLease(db: Db): string {
+interface LeaseRow {
+  owner_id: string;
+  heartbeat_at: string;
+  pid: number | null;
+  hostname: string | null;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Acquires the single-instance lease. A restart of the same container (Docker restart, Bothost recreate)
+ * leaves the previous row behind until it becomes stale; instead of crash-looping until the TTL expires,
+ * we detect a dead process in the same container immediately and otherwise wait for the lease to expire.
+ */
+async function acquireLease(db: Db): Promise<string> {
   const owner = uuid();
-  const now = Date.now();
-  const existing = db.get<{ owner_id: string; heartbeat_at: string; pid: number | null; hostname: string | null }>('SELECT * FROM instance_lease WHERE slot = 1');
-  if (existing && Date.now() - Date.parse(existing.heartbeat_at) < LEASE_TTL_MS) {
-    throw new Error(
-      `Обнаружен другой запущенный экземпляр приложения (pid ${existing.pid ?? '?'} на ${existing.hostname ?? '?'}, heartbeat ${existing.heartbeat_at}). ` +
-        'SQLite и фоновые воркеры рассчитаны на один экземпляр. Остановите его или дождитесь истечения блокировки (30 с).',
-    );
+  const hostname = os.hostname();
+  const deadline = Date.now() + LEASE_WAIT_MS;
+  let announced = false;
+  for (;;) {
+    const now = Date.now();
+    const existing = db.get<LeaseRow>('SELECT owner_id, heartbeat_at, pid, hostname FROM instance_lease WHERE slot = 1');
+    const fresh = existing ? now - Date.parse(existing.heartbeat_at) < LEASE_TTL_MS : false;
+    const sameContainer = existing?.hostname === hostname;
+    const holderDead = !existing || (sameContainer && existing.pid !== process.pid && !isProcessAlive(existing.pid));
+    if (!fresh || holderDead) {
+      db.run(
+        `INSERT INTO instance_lease (slot, owner_id, hostname, pid, heartbeat_at) VALUES (1, ?, ?, ?, ?)
+         ON CONFLICT(slot) DO UPDATE SET owner_id = excluded.owner_id, hostname = excluded.hostname, pid = excluded.pid, heartbeat_at = excluded.heartbeat_at`,
+        owner,
+        hostname,
+        process.pid,
+        new Date(now).toISOString(),
+      );
+      if (announced) console.log('Блокировка экземпляра получена, запуск продолжается.');
+      return owner;
+    }
+    if (now >= deadline) {
+      throw new Error(
+        `Обнаружен другой запущенный экземпляр приложения (pid ${existing?.pid ?? '?'} на ${existing?.hostname ?? '?'}, heartbeat ${existing?.heartbeat_at ?? '?'}). ` +
+          'SQLite и фоновые воркеры рассчитаны на один экземпляр. Остановите его или дождитесь истечения блокировки (30 с).',
+      );
+    }
+    if (!announced) {
+      console.warn(`Ожидание блокировки экземпляра (pid ${existing?.pid ?? '?'} на ${existing?.hostname ?? '?'})…`);
+      announced = true;
+    }
+    await sleep(LEASE_POLL_MS);
   }
-  db.run(
-    `INSERT INTO instance_lease (slot, owner_id, hostname, pid, heartbeat_at) VALUES (1, ?, ?, ?, ?)
-     ON CONFLICT(slot) DO UPDATE SET owner_id = excluded.owner_id, hostname = excluded.hostname, pid = excluded.pid, heartbeat_at = excluded.heartbeat_at`,
-    owner,
-    os.hostname(),
-    process.pid,
-    new Date(now).toISOString(),
-  );
-  return owner;
 }
 
 async function main(): Promise<void> {
@@ -45,7 +91,7 @@ async function main(): Promise<void> {
   const cfg = loadConfig();
   const db = new Db(cfg.dbFile);
   let leaseOwner: string | null = null;
-  if (cfg.instanceLease) leaseOwner = acquireLease(db);
+  if (cfg.instanceLease) leaseOwner = await acquireLease(db);
 
   const built = await buildApp({ config: cfg, db });
   const { app, ctx } = built;
@@ -58,7 +104,7 @@ async function main(): Promise<void> {
       } catch (err) {
         console.error('[lease] heartbeat failed:', err);
       }
-    }, 10_000);
+    }, LEASE_HEARTBEAT_MS);
     heartbeat.unref?.();
   }
 
